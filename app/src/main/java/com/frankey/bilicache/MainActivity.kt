@@ -147,7 +147,7 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
         )
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) model.scan(Source.TREE, uri)
+        if (uri != null) model.onTreePicked(uri)
     }
     fun pick(path: String) {
         runCatching { picker.launch(initialFolder(path)) }

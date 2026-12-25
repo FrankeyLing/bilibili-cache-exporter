@@ -3,6 +3,7 @@ package com.frankey.bilicache
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.util.Log
 import androidx.compose.runtime.getValue
@@ -13,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -44,7 +46,10 @@ data class ExportUiState(
 
 private const val RECONNECT = "只读助手未运行。"
 
-const val CACHE_PATH = "Android/data/tv.danmaku.bili/download"
+private fun Uri.originalTreeGrant(): OriginalTreeGrant? {
+    if (scheme != "content" || !DocumentsContract.isTreeUri(this) || pathSegments.size != 2) return null
+    return OriginalTreeGrant.match(authority, DocumentsContract.getTreeDocumentId(this))
+}
 
 class ExportViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = application.getSharedPreferences("bili-cache-exporter", 0)
@@ -63,15 +68,42 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
 
     fun scanOriginal() {
         // Do not restore a snapshot, a public copy or a helper connection as the original.
-        val original = resolver.persistedUriPermissions.firstOrNull { grant ->
-            val uri = grant.uri
-            grant.isReadPermission && uri.authority == "com.android.externalstorage.documents" &&
-                DocumentsContract.isTreeUri(uri) &&
-                DocumentsContract.getTreeDocumentId(uri) in setOf(
-                    "primary:$CACHE_PATH", "primary:Android/data/tv.danmaku.bili", "primary:Android/data"
-                )
+        val volumes = runCatching {
+            getApplication<Application>().getSystemService(StorageManager::class.java)
+                ?.storageVolumes.orEmpty().mapNotNull { it.uuid }.toSet()
+        }.getOrDefault(emptySet())
+        val originals = resolver.persistedUriPermissions.mapNotNull { grant ->
+            if (!grant.isReadPermission) return@mapNotNull null
+            val rank = grant.uri.originalTreeGrant()?.priority(volumes) ?: return@mapNotNull null
+            rank to grant.uri
+        }.sortedBy { it.first }.map { it.second }
+        if (originals.isEmpty()) scan(Source.DIRECT) else startScan(Source.TREE, originals)
+    }
+
+    fun onTreePicked(uri: Uri) {
+        if (uri.scheme != "content" || !DocumentsContract.isTreeUri(uri)) {
+            report("系统没有返回可读取的文件夹，请重新选择。")
+            return
         }
-        if (original != null) scan(Source.TREE, original.uri) else scan(Source.DIRECT)
+        // After process recreation the initial scan may still be running. Claim the
+        // picker grant before waiting, and scan the exact tree returned by the system.
+        val persistent = runCatching {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }.isSuccess
+        if (persistent && uri.originalTreeGrant() == null) {
+            val previous = preferences.getString("source_uri", null)?.let(Uri::parse)
+            preferences.edit().putString("source_uri", uri.toString()).apply()
+            // Older releases also stored the original tree under this preference.
+            if (previous != null && previous != uri && previous.originalTreeGrant() == null) {
+                runCatching {
+                    resolver.releasePersistableUriPermission(previous, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+        }
+        viewModelScope.launch {
+            state.first { !it.busy }
+            startScan(Source.TREE, listOf(uri), persistent)
+        }
     }
 
     fun importArchive(uri: Uri) {
@@ -148,43 +180,34 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refresh() {
         val current = _state.value
-        current.source?.let { scan(it, current.sourceUri) }
+        current.source?.let { startScan(it, listOfNotNull(current.sourceUri)) }
     }
 
-    fun scan(source: Source, uri: Uri? = null) {
+    fun scan(source: Source) = startScan(source, emptyList())
+
+    private fun startScan(source: Source, trees: List<Uri>, persistent: Boolean = true) {
         if (_state.value.busy) return
-        require((source == Source.TREE) == (uri != null))
+        require((source == Source.TREE) == trees.isNotEmpty())
+        val uri = trees.firstOrNull()
         val old = _state.value
         _state.value = ExportUiState(source, uri, isScanning = true)
         viewModelScope.launch {
             try {
                 val app = getApplication<Application>()
-                val result = withContext(Dispatchers.IO) {
+                val (usedUri, result) = withContext(Dispatchers.IO) {
                     when (source) {
                         Source.READER -> {
                             _readerOnline.value = CacheReaderClient.ready()
                             check(_readerOnline.value) { RECONNECT }
-                            BiliCacheParser.scanReader(app)
+                            null to BiliCacheParser.scanReader(app)
                         }
-                        Source.IMPORT -> archives.scan()
-                        Source.DIRECT -> BiliCacheParser.scanDefault(app)
-                        Source.TREE -> BiliCacheParser.scan(app, requireNotNull(uri))
+                        Source.IMPORT -> null to archives.scan()
+                        Source.DIRECT -> null to BiliCacheParser.scanDefault(app)
+                        Source.TREE -> readFirstAvailableTree(trees) { BiliCacheParser.scan(app, it) }
                     }
                 }
-                val persistent = uri == null || runCatching {
-                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }.isSuccess
                 if (persistent) {
-                    val previous = preferences.getString("source_uri", null)
-                    val replaceTree = source == Source.TREE
-                    preferences.edit().putString("source", source.name).apply {
-                        if (replaceTree) putString("source_uri", uri?.toString())
-                    }.apply()
-                    if (replaceTree && previous != null && previous != uri?.toString()) {
-                        runCatching {
-                            resolver.releasePersistableUriPermission(Uri.parse(previous), Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                    }
+                    preferences.edit().putString("source", source.name).apply()
                 }
                 val notice = if (persistent) emptyList() else listOf("系统只允许本次读取。下次打开应用时请重新选择目录。")
                 val empty = if (result.videos.isEmpty() && result.warnings.isEmpty()) {
@@ -192,7 +215,7 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
                     else "此目录下没有完整的缓存视频。请确认视频已下载完成，并检查所选目录。"
                 } else null
                 _state.update {
-                    it.copy(isScanning = false, videos = result.videos, error = empty,
+                    it.copy(sourceUri = usedUri, isScanning = false, videos = result.videos, error = empty,
                         warnings = notice + result.warnings, exported = old.exported.filterKeys { id ->
                             result.videos.any { video -> video.id == id }
                         })
