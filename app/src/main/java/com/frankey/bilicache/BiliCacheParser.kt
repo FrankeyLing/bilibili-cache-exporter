@@ -72,7 +72,7 @@ object BiliCacheParser {
         }
     }
 
-    private fun scanFiles(resolver: ContentResolver, root: File): ScanResult {
+    internal fun scanFiles(resolver: ContentResolver, root: File): ScanResult {
         return scanRoot(resolver, Node(Uri.fromFile(root), root.name, true), root.path) { directory ->
             val folder = File(requireNotNull(directory.uri.path))
             val files = folder.listFiles() ?: error("目录不存在或系统拒绝访问 " + folder.path + "。请通过系统文件选择器授权。")

@@ -34,6 +34,9 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import java.util.Locale
@@ -48,6 +51,18 @@ private val Panel = RoundedCornerShape(20.dp)
 class MainActivity : ComponentActivity() {
     private val model by viewModels<ExportViewModel>()
 
+    private var incoming by mutableStateOf<Uri?>(null)
+
+    private fun receive(intent: Intent) {
+        if (intent.action != Intent.ACTION_SEND) return
+        val uri = runCatching {
+            IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                ?: intent.clipData?.takeIf { it.itemCount == 1 }?.getItemAt(0)?.uri
+        }.getOrNull()
+        if (uri?.scheme == "content") incoming = uri
+        else model.report("请用文件管理器分享缓存文件夹生成的压缩包。")
+    }
+
     override fun onResume() {
         super.onResume()
         model.checkReader()
@@ -55,17 +70,29 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        model.checkReader()
+        receive(intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            receive(intent)
+        } else {
+            incoming = savedInstanceState?.getString("incoming")?.let(Uri::parse)
+        }
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(primary = Blue, onPrimary = Color.White, background = Paper,
                     surface = Color.White, onSurface = Ink, onBackground = Ink),
-            ) { ExportScreen(model) }
+            ) {
+                ExportScreen(model, incoming) { incoming = null }
+            }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("incoming", incoming?.toString())
+        super.onSaveInstanceState(outState)
     }
 }
 
@@ -73,13 +100,68 @@ private fun initialFolder(path: String) =
     DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$path")
 
 @Composable
-private fun ExportScreen(model: ExportViewModel) {
+private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () -> Unit) {
     val state by model.state.collectAsStateWithLifecycle()
     val online by model.readerOnline.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var pending by rememberSaveable { mutableStateOf<Source?>(null) }
     var menu by remember { mutableStateOf(false) }
     var help by rememberSaveable { mutableStateOf(false) }
+    var clearing by rememberSaveable { mutableStateOf(false) }
+    var selected by rememberSaveable { mutableStateOf<Uri?>(null) }
+    val archivePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
+        selected = it
+    }
+    fun chooseArchive() {
+        runCatching { archivePicker.launch(arrayOf("application/zip", "application/x-zip-compressed")) }
+            .onFailure { model.report("无法打开系统文件选择器，请从文件管理器分享缓存文件夹。") }
+    }
+    val archive = shared ?: selected
+    if (archive != null) {
+        fun dismiss() { selected = null; dismissShare() }
+        AlertDialog(
+            onDismissRequest = ::dismiss,
+            title = { Text("导入缓存文件夹？") },
+            text = {
+                Text("应用会在手机上保存一份缓存副本，下次打开就能直接导出。" +
+                    if (model.hasCopy) "本次导入成功后，应用会替换上次导入的副本。已导出的视频会保留。" else
+                        "导出后可以从右上角菜单清除副本。")
+            },
+            confirmButton = { TextButton(enabled = !state.busy, onClick = {
+                dismiss()
+                model.importArchive(archive)
+            }) { Text(if (state.busy) "请等待当前任务完成" else "导入") } },
+            dismissButton = { TextButton(onClick = ::dismiss) { Text("取消") } },
+        )
+    }
+    if (clearing) {
+        AlertDialog(
+            onDismissRequest = { clearing = false },
+            title = { Text("清除导入的副本？") },
+            text = { Text("哔哩哔哩的原始缓存和已导出的视频都会保留。再次导出时可以重新分享文件夹。") },
+            confirmButton = { TextButton(onClick = { clearing = false; model.clearArchive() }) { Text("清除副本") } },
+            dismissButton = { TextButton(onClick = { clearing = false }) { Text("取消") } },
+        )
+    }
+    fun cxLauncher() = context.packageManager.getLaunchIntentForPackage("com.cxinventor.file.explorer")
+    var cx by remember(context) { mutableStateOf(cxLauncher()) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { cx = cxLauncher() }
+    fun openCx() {
+        // Ask Cx to navigate to the parent so "download" can be selected in one long press.
+        // It opens the location with its own permissions. No read grant is requested here.
+        val folder = Intent(Intent.ACTION_VIEW).apply {
+            setPackage("com.cxinventor.file.explorer")
+            setDataAndType(initialFolder(CACHE_PATH.substringBeforeLast('/')), "resource/folder")
+        }
+        runCatching { context.startActivity(folder) }
+            .recoverCatching { context.startActivity(requireNotNull(cx)) }
+            .onFailure { model.report("未能打开 Cx 文件管理器，请手动打开后分享文件夹。") }
+    }
+    fun findCx() {
+        val page = Uri.parse("https://play.google.com/store/apps/details?id=com.cxinventor.file.explorer")
+        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, page)) }
+            .onFailure { model.report("无法打开下载页。可以用其他文件管理器分享缓存压缩包。") }
+    }
     if (help) {
         AlertDialog(
             onDismissRequest = { help = false },
@@ -143,7 +225,7 @@ private fun ExportScreen(model: ExportViewModel) {
                         Spacer(Modifier.width(10.dp))
                         Text("缓存导出", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold, color = Ink)
-                        if (state.source != null) {
+                        if (state.source != null && state.source != Source.IMPORT) {
                             IconButton(onClick = model::refresh, enabled = !state.busy) {
                                 Icon(Icons.Outlined.Refresh, "重新扫描")
                             }
@@ -153,6 +235,19 @@ private fun ExportScreen(model: ExportViewModel) {
                                 Icon(Icons.Outlined.MoreVert, "更多扫描方式")
                             }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                if (cx != null) DropdownMenuItem(text = { Text("在 Cx 中打开缓存目录") },
+                                    onClick = { menu = false; openCx() })
+                                DropdownMenuItem(text = { Text("导入缓存压缩包") },
+                                    onClick = { menu = false; chooseArchive() })
+                                if (model.hasCopy) {
+                                    if (state.source != Source.IMPORT) DropdownMenuItem(text = { Text("查看已导入的缓存") },
+                                        onClick = { menu = false; model.scan(Source.IMPORT) })
+                                    DropdownMenuItem(text = { Text("清除导入的副本") },
+                                        onClick = { menu = false; clearing = true })
+                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(text = { Text("授权读取哔哩哔哩缓存") },
+                                    onClick = { menu = false; pick(CACHE_PATH) })
                                 DropdownMenuItem(text = { Text("选择其他文件夹") },
                                     onClick = { menu = false; pick("Download") })
                                 DropdownMenuItem(text = { Text(if (online) "使用只读助手扫描" else "连接只读助手") },
@@ -176,7 +271,7 @@ private fun ExportScreen(model: ExportViewModel) {
                             val active = state.videos.isNotEmpty() || state.isScanning
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text(if (state.source == null || state.path == CACHE_PATH) "哔哩哔哩缓存" else "缓存目录",
+                                    Text(if (state.source == null || state.path == CACHE_PATH || state.source == Source.IMPORT) "哔哩哔哩缓存" else "缓存目录",
                                         fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                                     if (state.path.isNotEmpty()) {
                                         Text(state.path, color = Muted, style = MaterialTheme.typography.bodySmall,
@@ -185,26 +280,44 @@ private fun ExportScreen(model: ExportViewModel) {
                                 }
                                 if (state.source == Source.READER && online) {
                                     Text("只读助手已连接", color = Blue, style = MaterialTheme.typography.labelMedium)
+                                } else if (active && state.source == Source.IMPORT) {
+                                    TextButton(onClick = { if (cx != null) openCx() else chooseArchive() },
+                                        enabled = !state.busy) { Text(if (cx != null) "从 Cx 导入" else "重新导入") }
                                 } else if (active) TextButton(onClick = { pick(CACHE_PATH) }, enabled = !state.busy) { Text("重新授权") }
                             }
                             if (!active) {
-                                if (Build.VERSION.SDK_INT >= 30) {
-                                    OutlinedButton(onClick = { model.scan(Source.READER) },
-                                        modifier = Modifier.fillMaxWidth()) {
-                                        Text(if (online) "使用只读助手扫描" else "连接只读助手")
-                                    }
-                                    if (!online) TextButton(onClick = { help = true }, modifier = Modifier.fillMaxWidth()) {
-                                        Text("怎样启动只读助手？")
-                                    }
-                                }
-                                Text("系统允许选择原目录时，请在文件选择器中确认哔哩哔哩的 download 文件夹。",
+                                Text("在 Cx 文件管理器中长按 download 文件夹。如果只想导入单条视频，可以进入 download 后长按对应的文件夹。",
                                     style = MaterialTheme.typography.bodyMedium, color = Muted)
-                                Button(onClick = { pick(CACHE_PATH) }, modifier = Modifier.fillMaxWidth()) { Text("授权读取哔哩哔哩缓存") }
-                                TextButton(onClick = { pick("Download") }, modifier = Modifier.fillMaxWidth()) { Text("选择其他文件夹") }
-                                Text("如果系统不允许选择原目录，可以用文件管理器将缓存复制到下载目录下的子文件夹，再选择该文件夹。",
-                                    color = Muted, style = MaterialTheme.typography.bodySmall)
+                                Text(CACHE_PATH, fontWeight = FontWeight.Medium, color = Blue,
+                                    style = MaterialTheme.typography.bodyMedium)
+                                Text("依次点击「更多」→「分享」→「哔哩哔哩缓存导出」，然后确认导入。",
+                                    style = MaterialTheme.typography.bodyMedium, color = Muted)
+                                Button(onClick = { if (cx != null) openCx() else findCx() },
+                                    modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (cx != null) "在 Cx 中打开缓存目录" else "获取 Cx 文件管理器")
+                                }
+                                if (cx == null) Text("如果已有压缩包，或系统允许直接选择缓存目录，可以使用以下方式。",
+                                    style = MaterialTheme.typography.bodySmall, color = Muted)
+                                OutlinedButton(onClick = ::chooseArchive, modifier = Modifier.fillMaxWidth()) {
+                                    Text("选择缓存压缩包")
+                                }
+                                TextButton(onClick = { pick(CACHE_PATH) }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("授权读取哔哩哔哩缓存")
+                                }
+                                if (online) TextButton(onClick = { model.scan(Source.READER) },
+                                    modifier = Modifier.fillMaxWidth()) { Text("使用只读助手扫描") }
                             }
-                            if (state.isScanning) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            if (state.isScanning) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                state.importBytes?.let {
+                                    Text("正在导入，已读取 ${it / 1048576} 兆字节。请保持应用在前台。", color = Muted,
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            } else if (state.source == Source.IMPORT && active) {
+                                Text(if (cx != null) "更新列表时，请在 Cx 中长按 download，点击「更多」→「分享」→「哔哩哔哩缓存导出」。"
+                                    else "新增缓存后，请重新分享文件夹。导入成功后会替换当前列表。",
+                                    style = MaterialTheme.typography.bodySmall, color = Muted)
+                            }
                             HorizontalDivider(color = Paper)
                             Text("保存位置  ·  下载 / BiliCacheExport", color = Blue, style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium)
