@@ -48,6 +48,16 @@ private val Panel = RoundedCornerShape(20.dp)
 class MainActivity : ComponentActivity() {
     private val model by viewModels<ExportViewModel>()
 
+    override fun onResume() {
+        super.onResume()
+        model.checkReader()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        model.checkReader()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -65,9 +75,20 @@ private fun initialFolder(path: String) =
 @Composable
 private fun ExportScreen(model: ExportViewModel) {
     val state by model.state.collectAsStateWithLifecycle()
+    val online by model.readerOnline.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var pending by rememberSaveable { mutableStateOf<Source?>(null) }
     var menu by remember { mutableStateOf(false) }
+    var help by rememberSaveable { mutableStateOf(false) }
+    if (help) {
+        AlertDialog(
+            onDismissRequest = { help = false },
+            title = { Text("连接只读助手") },
+            text = { Text("请在已安装安卓平台工具的电脑上下载本版本发布页的 Start-BiliCache.ps1。连接手机并允许调试后，在 PowerShell 中运行脚本。\n\n应用显示“只读助手已连接”后，可以断开电脑。助手只向本应用提供哔哩哔哩缓存。\n\n重启手机、升级应用或关闭助手后，请重新运行脚本。") },
+            confirmButton = { TextButton(onClick = { help = false; model.scan(Source.READER) }) { Text("连接只读助手") } },
+            dismissButton = { TextButton(onClick = { help = false }) { Text("关闭") } },
+        )
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) model.scan(Source.TREE, uri)
     }
@@ -134,6 +155,10 @@ private fun ExportScreen(model: ExportViewModel) {
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                 DropdownMenuItem(text = { Text("选择其他文件夹") },
                                     onClick = { menu = false; pick("Download") })
+                                DropdownMenuItem(text = { Text(if (online) "使用只读助手扫描" else "连接只读助手") },
+                                    onClick = { menu = false; if (online) model.scan(Source.READER) else help = true })
+                                if (online) DropdownMenuItem(text = { Text("关闭只读助手") },
+                                    onClick = { menu = false; model.stopReader() })
                                 HorizontalDivider()
                                 Text(if (Build.VERSION.SDK_INT >= 30) "以下方式需要管理所有文件权限" else "以下方式需要存储权限",
                                     Modifier.padding(14.dp), color = Muted, style = MaterialTheme.typography.labelMedium)
@@ -158,10 +183,21 @@ private fun ExportScreen(model: ExportViewModel) {
                                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
-                                if (active) TextButton(onClick = { pick(CACHE_PATH) }, enabled = !state.busy) { Text("重新授权") }
+                                if (state.source == Source.READER && online) {
+                                    Text("只读助手已连接", color = Blue, style = MaterialTheme.typography.labelMedium)
+                                } else if (active) TextButton(onClick = { pick(CACHE_PATH) }, enabled = !state.busy) { Text("重新授权") }
                             }
                             if (!active) {
-                                Text("请在系统选择器中确认哔哩哔哩的 download 文件夹。授权后，应用每次打开都会自动扫描这个目录。",
+                                if (Build.VERSION.SDK_INT >= 30) {
+                                    OutlinedButton(onClick = { model.scan(Source.READER) },
+                                        modifier = Modifier.fillMaxWidth()) {
+                                        Text(if (online) "使用只读助手扫描" else "连接只读助手")
+                                    }
+                                    if (!online) TextButton(onClick = { help = true }, modifier = Modifier.fillMaxWidth()) {
+                                        Text("怎样启动只读助手？")
+                                    }
+                                }
+                                Text("系统允许选择原目录时，请在文件选择器中确认哔哩哔哩的 download 文件夹。",
                                     style = MaterialTheme.typography.bodyMedium, color = Muted)
                                 Button(onClick = { pick(CACHE_PATH) }, modifier = Modifier.fillMaxWidth()) { Text("授权读取哔哩哔哩缓存") }
                                 TextButton(onClick = { pick("Download") }, modifier = Modifier.fillMaxWidth()) { Text("选择其他文件夹") }

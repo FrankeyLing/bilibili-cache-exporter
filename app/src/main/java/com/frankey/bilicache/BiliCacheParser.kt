@@ -10,6 +10,7 @@ import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 import java.util.Locale
+import java.util.concurrent.CancellationException
 
 /** Enumerates only the selected tree or the requested filesystem directory. */
 object BiliCacheParser {
@@ -60,6 +61,17 @@ object BiliCacheParser {
         return scanFiles(context.contentResolver, root)
     }
 
+    fun scanReader(context: Context): ScanResult {
+        val root = Node(CacheContentProvider.root(context), "download", true)
+        return scanRoot(context.contentResolver, root, "") { directory ->
+            val path = directory.uri.pathSegments.joinToString("/")
+            readFromHelper { CacheReaderClient.list(path) }.map { child ->
+                val uri = directory.uri.buildUpon().appendPath(child.name).build()
+                Node(uri, child.name, child.directory, child.size)
+            }
+        }
+    }
+
     private fun scanFiles(resolver: ContentResolver, root: File): ScanResult {
         return scanRoot(resolver, Node(Uri.fromFile(root), root.name, true), root.path) { directory ->
             val folder = File(requireNotNull(directory.uri.path))
@@ -90,6 +102,10 @@ object BiliCacheParser {
                     val data = it.readBytesBounded()
                     JSONObject(String(data, Charsets.UTF_8))
                 }
+            } catch (e: ReaderAccessException) {
+                throw e
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 null
             }
@@ -101,6 +117,7 @@ object BiliCacheParser {
             val entries = try {
                 list(folder)
             } catch (e: Exception) {
+                if (e is ReaderAccessException || e is CancellationException) throw e
                 if (depth == 0) throw IllegalStateException(
                     "无法读取目录 " + folder.name + "。请检查目录是否存在，并重新授权。", e
                 )

@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-enum class Source { TREE, DIRECT, DOWNLOADS }
+enum class Source { TREE, DIRECT, DOWNLOADS, READER }
 
 data class ExportUiState(
     val source: Source? = null,
@@ -30,7 +30,7 @@ data class ExportUiState(
 ) {
     val busy: Boolean get() = isScanning || exportingId != null
     val path: String get() = when (source) {
-        Source.DIRECT -> CACHE_PATH
+        Source.DIRECT, Source.READER -> CACHE_PATH
         Source.DOWNLOADS -> "Download"
         Source.TREE -> sourceUri?.let {
             DocumentsContract.getTreeDocumentId(it).removePrefix("primary:")
@@ -38,6 +38,8 @@ data class ExportUiState(
         null -> ""
     }
 }
+
+private const val RECONNECT = "只读助手未运行。请用电脑启动助手，再点击“连接只读助手”。"
 
 const val CACHE_PATH = "Android/data/tv.danmaku.bili/download"
 
@@ -47,13 +49,47 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
     private val _state = MutableStateFlow(ExportUiState())
     val state = _state.asStateFlow()
 
+    private val _readerOnline = MutableStateFlow(false)
+    val readerOnline = _readerOnline.asStateFlow()
+
     init {
         val uri = preferences.getString("source_uri", null)?.let(Uri::parse)
         val saved = preferences.getString("source", null)
         when {
+            saved == Source.READER.name -> scan(Source.READER)
             uri != null && DocumentsContract.isTreeUri(uri) -> scan(Source.TREE, uri)
             saved == Source.DIRECT.name -> scan(Source.DIRECT)
             saved == Source.DOWNLOADS.name -> scan(Source.DOWNLOADS)
+        }
+    }
+
+    fun checkReader() {
+        viewModelScope.launch {
+            val available = withContext(Dispatchers.IO) { CacheReaderClient.ready() }
+            val reconnected = available && !_readerOnline.value
+            _readerOnline.value = available
+            val current = _state.value
+            if (reconnected && !current.busy && (current.source == null ||
+                    current.source == Source.READER && current.error != null ||
+                    current.source == Source.DIRECT && current.videos.isEmpty())) scan(Source.READER)
+            if (!available && current.source == Source.READER && !current.busy) {
+                _state.update { ExportUiState(Source.READER, error = RECONNECT) }
+            }
+        }
+    }
+
+    fun stopReader() {
+        if (_state.value.busy) return
+        viewModelScope.launch {
+            val stopped = withContext(Dispatchers.IO) {
+                runCatching { CacheReaderClient.stop() }.isSuccess || !CacheReaderClient.ready()
+            }
+            if (!stopped) return@launch report("未能关闭只读助手，请重试。")
+            _readerOnline.value = false
+            if (_state.value.source == Source.READER) {
+                preferences.edit().remove("source").apply()
+                _state.value = ExportUiState()
+            }
         }
     }
 
@@ -74,6 +110,11 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
                 val app = getApplication<Application>()
                 val result = withContext(Dispatchers.IO) {
                     when (source) {
+                        Source.READER -> {
+                            _readerOnline.value = CacheReaderClient.ready()
+                            check(_readerOnline.value) { RECONNECT }
+                            BiliCacheParser.scanReader(app)
+                        }
                         Source.DIRECT -> BiliCacheParser.scanDefault(app)
                         Source.DOWNLOADS -> BiliCacheParser.scanPublicDownload(app)
                         Source.TREE -> BiliCacheParser.scan(app, requireNotNull(uri))
@@ -84,9 +125,10 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
                 }.isSuccess
                 if (persistent) {
                     val previous = preferences.getString("source_uri", null)
-                    preferences.edit().putString("source", source.name)
-                        .putString("source_uri", uri?.toString()).apply()
-                    if (previous != null && previous != uri?.toString()) {
+                    preferences.edit().putString("source", source.name).apply {
+                        if (source != Source.READER) putString("source_uri", uri?.toString())
+                    }.apply()
+                    if (source != Source.READER && previous != null && previous != uri?.toString()) {
                         runCatching {
                             resolver.releasePersistableUriPermission(Uri.parse(previous), Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
@@ -94,7 +136,7 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val notice = if (persistent) emptyList() else listOf("系统只允许本次读取。下次打开应用时请重新选择目录。")
                 val empty = if (result.videos.isEmpty() && result.warnings.isEmpty()) {
-                    if (source == Source.DIRECT) "直接扫描没有找到缓存。系统可能限制了访问，请尝试授权读取缓存目录。"
+                    if (source == Source.DIRECT) "直接扫描没有找到缓存。可以选择目录授权或连接只读助手。"
                     else "此目录下没有完整的缓存视频。请确认视频已下载完成，并检查所选目录。"
                 } else null
                 _state.update {
@@ -107,7 +149,10 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
                 throw e
             } catch (e: Exception) {
                 Log.w("BiliCache", "Failed to scan selected directory", e)
-                val error = if (e is SecurityException) "系统拒绝读取这个目录，请重新授权。"
+                if (source == Source.READER) _readerOnline.value = withContext(Dispatchers.IO) { CacheReaderClient.ready() }
+                val error = if (source == Source.READER && !_readerOnline.value) RECONNECT
+                    else if (source == Source.DIRECT) "系统无法直接读取哔哩哔哩目录。可以选择目录授权或连接只读助手。"
+                    else if (e is SecurityException) "系统拒绝读取这个目录，请重新授权。"
                     else e.message ?: "无法读取缓存目录，请重新授权。"
                 _state.value = if (old.videos.isNotEmpty() && (old.source != source || old.sourceUri != uri)) {
                     old.copy(error = error)
@@ -132,6 +177,13 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
                 throw e
             } catch (e: Exception) {
                 Log.e("BiliCache", "Failed to export both tracks", e)
+                if (current.source == Source.READER) {
+                    _readerOnline.value = withContext(Dispatchers.IO) { CacheReaderClient.ready() }
+                    if (!_readerOnline.value) {
+                        _state.value = ExportUiState(Source.READER, error = RECONNECT)
+                        return@launch
+                    }
+                }
                 val detail = when (e) {
                     is SecurityException -> "请重新授权读取缓存目录。"
                     is java.io.FileNotFoundException -> "无法打开文件，请检查缓存是否已删除。"

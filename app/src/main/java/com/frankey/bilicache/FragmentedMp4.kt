@@ -161,8 +161,12 @@ object FragmentedMp4 {
             }
         }
 
-        fun movieDuration(movieScale: Long): Long =
-            (duration.toDouble() * movieScale / scale + 0.5).toLong()
+        fun movieDuration(movieScale: Long): Long {
+            // A movie tick can cover many audio samples. A synthesized end time
+            // must never fall before the last sample, even by a fraction of a tick.
+            val ticks = Math.multiplyExact(duration, movieScale)
+            return ticks / scale + if (ticks % scale == 0L) 0L else 1L
+        }
 
         fun build(movieScale: Long): ByteArray {
             val trackTime = movieDuration(movieScale)
@@ -174,24 +178,28 @@ object FragmentedMp4 {
                 val entries = list.buffer(12)
                 val n = entries.int
                 val originalScale = source.moov.child("mvhd").timescale()
-                check(n >= 0 && n <= entries.remaining() / 12) { INVALID }
                 val wide = list[8].toInt() == 1
-                // Expanding a no-op edit into an explicit trim can move the first
-                // reordered frame to time zero and discard the initial video delay.
-                if (n == 1 && hasComposition) {
-                    val ratePosition = if (wide) 32 else 24
-                    if ((16 until ratePosition).all { list[it].toInt() == 0 } &&
-                        entries.getInt(ratePosition) == 0x10000
-                    ) return@let byteArrayOf()
+                val stride = if (wide) 20 else 12
+                check(n >= 0 && n <= entries.remaining() / stride) { INVALID }
+                // An open, normal-speed edit starting at zero does nothing. Giving it
+                // a finite duration can trim the final audio frame or shift video.
+                if (n == 1) {
+                    val duration = if (wide) entries.getLong(16) else entries.getInt(16).toLong()
+                    val start = if (wide) entries.getLong(24) else entries.getInt(20).toLong()
+                    val rate = entries.getInt(16 + stride - 4)
+                    if (duration == 0L && start == 0L && rate == 0x10000) return@let byteArrayOf()
                 }
                 repeat(n) {
                     val pos = entries.position()
                     val old = if (wide) entries.long else entries.uint()
                     // An open-ended fragment edit must specify the full duration in a flat file.
-                    val replacement = if (n == 1 && old == 0L) trackTime
-                        else (old.toDouble() * movieScale / originalScale + 0.5).toLong()
+                    val replacement = when {
+                        n == 1 && old == 0L -> trackTime
+                        movieScale == originalScale -> old
+                        else -> (old.toDouble() * movieScale / originalScale + 0.5).toLong()
+                    }
                     entries.setTime(pos, replacement, wide)
-                    entries.position(pos + if (wide) 20 else 12)
+                    entries.position(pos + stride)
                 }
                 box("edts", list)
             } ?: byteArrayOf()
