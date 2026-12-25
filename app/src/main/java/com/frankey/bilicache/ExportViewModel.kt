@@ -1,0 +1,144 @@
+package com.frankey.bilicache
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+enum class Source { TREE, DIRECT, DOWNLOADS }
+
+data class ExportUiState(
+    val source: Source? = null,
+    val sourceUri: Uri? = null,
+    val isScanning: Boolean = false,
+    val videos: List<CachedVideo> = emptyList(),
+    val warnings: List<String> = emptyList(),
+    val exportingId: String? = null,
+    val exportProgress: Int = 0,
+    val exported: Map<String, Uri> = emptyMap(),
+    val error: String? = null,
+) {
+    val busy: Boolean get() = isScanning || exportingId != null
+    val path: String get() = when (source) {
+        Source.DIRECT -> CACHE_PATH
+        Source.DOWNLOADS -> "Download"
+        Source.TREE -> sourceUri?.let {
+            DocumentsContract.getTreeDocumentId(it).removePrefix("primary:")
+        }.orEmpty()
+        null -> ""
+    }
+}
+
+const val CACHE_PATH = "Android/data/tv.danmaku.bili/download"
+
+class ExportViewModel(application: Application) : AndroidViewModel(application) {
+    private val preferences = application.getSharedPreferences("bili-cache-exporter", 0)
+    private val resolver = application.contentResolver
+    private val _state = MutableStateFlow(ExportUiState())
+    val state = _state.asStateFlow()
+
+    init {
+        val uri = preferences.getString("source_uri", null)?.let(Uri::parse)
+        val saved = preferences.getString("source", null)
+        when {
+            uri != null && DocumentsContract.isTreeUri(uri) -> scan(Source.TREE, uri)
+            saved == Source.DIRECT.name -> scan(Source.DIRECT)
+            saved == Source.DOWNLOADS.name -> scan(Source.DOWNLOADS)
+        }
+    }
+
+    fun report(text: String) = _state.update { it.copy(error = text) }
+
+    fun refresh() {
+        val current = _state.value
+        current.source?.let { scan(it, current.sourceUri) }
+    }
+
+    fun scan(source: Source, uri: Uri? = null) {
+        if (_state.value.busy) return
+        require((source == Source.TREE) == (uri != null))
+        val old = _state.value
+        _state.value = ExportUiState(source, uri, isScanning = true)
+        viewModelScope.launch {
+            try {
+                val app = getApplication<Application>()
+                val result = withContext(Dispatchers.IO) {
+                    when (source) {
+                        Source.DIRECT -> BiliCacheParser.scanDefault(app)
+                        Source.DOWNLOADS -> BiliCacheParser.scanPublicDownload(app)
+                        Source.TREE -> BiliCacheParser.scan(app, requireNotNull(uri))
+                    }
+                }
+                val persistent = uri == null || runCatching {
+                    resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }.isSuccess
+                if (persistent) {
+                    val previous = preferences.getString("source_uri", null)
+                    preferences.edit().putString("source", source.name)
+                        .putString("source_uri", uri?.toString()).apply()
+                    if (previous != null && previous != uri?.toString()) {
+                        runCatching {
+                            resolver.releasePersistableUriPermission(Uri.parse(previous), Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    }
+                }
+                val notice = if (persistent) emptyList() else listOf("系统只允许本次读取。下次打开应用时请重新选择目录。")
+                val empty = if (result.videos.isEmpty() && result.warnings.isEmpty()) {
+                    if (source == Source.DIRECT) "直接扫描没有找到缓存。系统可能限制了访问，请尝试授权读取缓存目录。"
+                    else "此目录下没有完整的缓存视频。请确认视频已下载完成，并检查所选目录。"
+                } else null
+                _state.update {
+                    it.copy(isScanning = false, videos = result.videos, error = empty,
+                        warnings = notice + result.warnings, exported = old.exported.filterKeys { id ->
+                            result.videos.any { video -> video.id == id }
+                        })
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("BiliCache", "Failed to scan selected directory", e)
+                val error = if (e is SecurityException) "系统拒绝读取这个目录，请重新授权。"
+                    else e.message ?: "无法读取缓存目录，请重新授权。"
+                _state.value = if (old.videos.isNotEmpty() && (old.source != source || old.sourceUri != uri)) {
+                    old.copy(error = error)
+                } else ExportUiState(source, uri, error = error)
+            }
+        }
+    }
+
+    fun export(video: CachedVideo) {
+        val current = _state.value
+        if (current.busy || current.videos.none { it.id == video.id }) return
+        _state.value = current.copy(exportingId = video.id, exportProgress = 0, error = null)
+        viewModelScope.launch {
+            try {
+                val uri = withContext(Dispatchers.IO) {
+                    MediaRemuxer(resolver).export(video) { progress ->
+                        _state.update { it.copy(exportProgress = progress) }
+                    }
+                }
+                _state.update { it.copy(exportingId = null, exportProgress = 100, exported = it.exported + (video.id to uri)) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("BiliCache", "Failed to export both tracks", e)
+                val detail = when (e) {
+                    is SecurityException -> "请重新授权读取缓存目录。"
+                    is java.io.FileNotFoundException -> "无法打开文件，请检查缓存是否已删除。"
+                    else -> e.message ?: "请检查缓存文件是否完整以及设备的剩余空间。"
+                }
+                _state.update { it.copy(exportingId = null, exportProgress = 0, error = "《${video.title}》导出失败。$detail") }
+            }
+        }
+    }
+}
