@@ -56,11 +56,6 @@ object BiliCacheParser {
         return scanFiles(context.contentResolver, root)
     }
 
-    fun scanPublicDownload(context: Context): ScanResult {
-        val root = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        return scanFiles(context.contentResolver, root)
-    }
-
     fun scanReader(context: Context): ScanResult {
         val root = Node(CacheContentProvider.root(context), "download", true)
         return scanRoot(context.contentResolver, root, "") { directory ->
@@ -75,7 +70,7 @@ object BiliCacheParser {
     internal fun scanFiles(resolver: ContentResolver, root: File): ScanResult {
         return scanRoot(resolver, Node(Uri.fromFile(root), root.name, true), root.path) { directory ->
             val folder = File(requireNotNull(directory.uri.path))
-            val files = folder.listFiles() ?: error("目录不存在或系统拒绝访问 " + folder.path + "。请通过系统文件选择器授权。")
+            val files = Files.newDirectoryStream(folder.toPath()).use { stream -> stream.map { it.toFile() } }
             files.filterNot { Files.isSymbolicLink(it.toPath()) }.map {
                 val isDirectory = it.isDirectory
                 Node(Uri.fromFile(it), it.name, isDirectory, if (isDirectory) null else it.length())
