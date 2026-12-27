@@ -9,7 +9,8 @@ internal fun originalReadError(error: Throwable): String {
     }
     return when (cause) {
         is AccessDeniedException, is SecurityException ->
-            "系统拒绝访问哔哩哔哩的原目录。如果系统文件选择器允许选中 download，请授权读取该目录。"
+            "系统拒绝访问哔哩哔哩的缓存目录，这台手机不支持直接读取原目录。" +
+                "请用文件管理器把缓存目录压缩后分享给本应用导入。"
         is NoSuchFileException ->
             "找不到哔哩哔哩的缓存目录，请检查客户端的下载位置。"
         else -> "无法列出原目录中的文件，请检查存储设备是否可用。"

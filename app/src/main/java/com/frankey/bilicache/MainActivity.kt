@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
-import android.provider.DocumentsContract
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -61,11 +60,6 @@ class MainActivity : ComponentActivity() {
         else model.report("请用文件管理器分享缓存文件夹生成的压缩包。")
     }
 
-    override fun onResume() {
-        super.onResume()
-        if (model.state.value.source == Source.READER) model.checkReader()
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         receive(intent)
@@ -94,16 +88,11 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun initialFolder(path: String) =
-    DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$path")
-
 @Composable
 private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () -> Unit) {
     val state by model.state.collectAsStateWithLifecycle()
-    val online by model.readerOnline.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var menu by remember { mutableStateOf(false) }
-    var help by rememberSaveable { mutableStateOf(false) }
     var clearing by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf<Uri?>(null) }
     val archivePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
@@ -140,22 +129,6 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
             dismissButton = { TextButton(onClick = { clearing = false }) { Text("取消") } },
         )
     }
-    if (help) {
-        AlertDialog(
-            onDismissRequest = { help = false },
-            title = { Text("连接只读助手") },
-            text = { Text("请在已安装安卓平台工具的电脑上下载本版本发布页的 Start-BiliCache.ps1。连接手机并允许调试后，在 PowerShell 中运行脚本。\n\n应用显示“只读助手已连接”后，可以断开电脑。助手只向本应用提供哔哩哔哩缓存。\n\n重启手机、升级应用或关闭助手后，请重新运行脚本。") },
-            confirmButton = { TextButton(onClick = { help = false; model.scan(Source.READER) }) { Text("连接只读助手") } },
-            dismissButton = { TextButton(onClick = { help = false }) { Text("关闭") } },
-        )
-    }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) model.onTreePicked(uri)
-    }
-    fun pick(path: String) {
-        runCatching { picker.launch(initialFolder(path)) }
-            .onFailure { model.report("系统无法打开文件选择器。请确认系统的“文件”应用已启用。") }
-    }
     var pendingSettings by rememberSaveable { mutableStateOf(false) }
     fun directAllowed() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
         else context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
@@ -181,7 +154,7 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
                     Uri.parse("package:${context.packageName}")))
             }.onFailure {
                 pendingSettings = false
-                model.report("系统没有提供所有文件访问设置，请选择单个缓存目录。")
+                model.report("系统没有提供「所有文件访问权限」的设置页面，请改为导入缓存压缩包。")
             }
         } else legacy.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
@@ -206,14 +179,14 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
                         Spacer(Modifier.width(10.dp))
                         Text("缓存导出", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold, color = Ink)
-                        if (state.source != null && state.source != Source.IMPORT) {
+                        if (state.source == Source.DIRECT) {
                             IconButton(onClick = model::refresh, enabled = !state.busy) {
                                 Icon(Icons.Outlined.Refresh, "重新扫描")
                             }
                         }
                         Box {
                             IconButton(onClick = { menu = true }, enabled = !state.busy) {
-                                Icon(Icons.Outlined.MoreVert, "更多扫描方式")
+                                Icon(Icons.Outlined.MoreVert, "更多选项")
                             }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                 DropdownMenuItem(text = { Text("扫描哔哩哔哩原目录") },
@@ -226,15 +199,6 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
                                     DropdownMenuItem(text = { Text("清除导入的副本") },
                                         onClick = { menu = false; clearing = true })
                                 }
-                                HorizontalDivider()
-                                DropdownMenuItem(text = { Text("授权读取哔哩哔哩缓存") },
-                                    onClick = { menu = false; pick(CACHE_PATH) })
-                                DropdownMenuItem(text = { Text("选择其他文件夹") },
-                                    onClick = { menu = false; pick("Download") })
-                                DropdownMenuItem(text = { Text(if (online) "使用只读助手扫描" else "连接只读助手") },
-                                    onClick = { menu = false; if (online) model.scan(Source.READER) else help = true })
-                                if (online) DropdownMenuItem(text = { Text("关闭只读助手") },
-                                    onClick = { menu = false; model.stopReader() })
                             }
                         }
                     }
@@ -245,19 +209,15 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
                             val active = state.videos.isNotEmpty() || state.isScanning
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text(if (state.source == null || state.path == CACHE_PATH || state.source == Source.IMPORT) "哔哩哔哩缓存" else "缓存目录",
+                                    Text("哔哩哔哩缓存",
                                         fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                                     if (state.path.isNotEmpty()) {
                                         Text(state.path, color = Muted, style = MaterialTheme.typography.bodySmall,
                                             maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
-                                if (state.source == Source.READER && online) {
-                                    Text("只读助手已连接", color = Blue, style = MaterialTheme.typography.labelMedium)
-                                } else if (active && state.source == Source.IMPORT) {
+                                if (active && state.source == Source.IMPORT) {
                                     TextButton(onClick = ::chooseArchive, enabled = !state.busy) { Text("重新导入") }
-                                } else if (active && state.source == Source.TREE) {
-                                    TextButton(onClick = { pick(CACHE_PATH) }, enabled = !state.busy) { Text("重新授权") }
                                 }
                             }
                             if (!active) {
@@ -268,9 +228,6 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
                                         missingDirectAccess -> "授予存储权限"
                                         else -> "重新扫描原目录"
                                     })
-                                }
-                                OutlinedButton(onClick = { pick(CACHE_PATH) }, modifier = Modifier.fillMaxWidth()) {
-                                    Text("选择原目录并授权")
                                 }
                                 if (model.hasCopy && state.source != Source.IMPORT) {
                                     TextButton(onClick = { model.scan(Source.IMPORT) }, modifier = Modifier.fillMaxWidth()) {

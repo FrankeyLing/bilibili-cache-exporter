@@ -4,74 +4,32 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
-import android.provider.DocumentsContract
-import android.provider.DocumentsContract.Document
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.CancellationException
 
-/** Enumerates only the selected tree or the requested filesystem directory. */
+/** Enumerates only the requested filesystem directory. */
 object BiliCacheParser {
     private const val PACKAGE = "tv.danmaku.bili"
+
+    /** Where the client keeps its downloads on shared storage. */
+    const val CACHE_PATH = "Android/data/$PACKAGE/download"
     private const val MAX_DEPTH = 12
     private const val MAX_METADATA_BYTES = 2 * 1024 * 1024
 
     private data class Node(val uri: Uri, val name: String, val directory: Boolean, val size: Long? = null)
 
-    fun scan(context: Context, treeUri: Uri): ScanResult {
-        val resolver = context.contentResolver
-        val id = DocumentsContract.getTreeDocumentId(treeUri)
-        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, id)
-        val path = id.substringAfter(':').trim('/')
-        val root = Node(uri, path.substringAfterLast('/'), true)
-        return scanRoot(resolver, root, path) { directory ->
-            val children = DocumentsContract.buildChildDocumentsUriUsingTree(
-                treeUri, DocumentsContract.getDocumentId(directory.uri)
-            )
-            val columns = arrayOf(
-                Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-                Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE
-            )
-            // DocumentFile.listFiles() hides provider errors as empty lists and re-queries each field.
-            val cursor = resolver.query(children, columns, null, null, null)
-                ?: error("系统无法列出目录 " + directory.name)
-            cursor.use {
-                val entries = mutableListOf<Node>()
-                while (it.moveToNext()) {
-                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, it.getString(0))
-                    entries += Node(
-                        childUri, it.getString(1).orEmpty(), it.getString(2) == Document.MIME_TYPE_DIR,
-                        if (it.isNull(3)) null else it.getLong(3),
-                    )
-                }
-                entries
-            }
-        }
-    }
-
     fun scanDefault(context: Context): ScanResult {
-        val base = Environment.getExternalStorageDirectory()
-        val direct = File(base, "Android/data/$PACKAGE/download")
+        val direct = File(Environment.getExternalStorageDirectory(), CACHE_PATH)
         val alias = aliasAndroidPath(direct.path)?.let(::File)
         val root = if (alias != null && alias.isDirectory) alias else direct
         return scanFiles(context.contentResolver, root)
     }
 
-    fun scanReader(context: Context): ScanResult {
-        val root = Node(CacheContentProvider.root(context), "download", true)
-        return scanRoot(context.contentResolver, root, "") { directory ->
-            val path = directory.uri.pathSegments.joinToString("/")
-            readFromHelper { CacheReaderClient.list(path) }.map { child ->
-                val uri = directory.uri.buildUpon().appendPath(child.name).build()
-                Node(uri, child.name, child.directory, child.size)
-            }
-        }
-    }
-
     internal fun scanFiles(resolver: ContentResolver, root: File): ScanResult {
-        return scanRoot(resolver, Node(Uri.fromFile(root), root.name, true), root.path) { directory ->
+        return scanRoot(resolver, Node(Uri.fromFile(root), root.name, true)) { directory ->
             val folder = File(requireNotNull(directory.uri.path))
             val files = Files.newDirectoryStream(folder.toPath()).use { stream -> stream.map { it.toFile() } }
             files.filterNot { Files.isSymbolicLink(it.toPath()) }.map {
@@ -84,7 +42,6 @@ object BiliCacheParser {
     private fun scanRoot(
         resolver: ContentResolver,
         root: Node,
-        path: String,
         list: (Node) -> List<Node>,
     ): ScanResult {
         val videos = linkedMapOf<String, CachedVideo>()
@@ -100,8 +57,6 @@ object BiliCacheParser {
                     val data = it.readBytesBounded()
                     JSONObject(String(data, Charsets.UTF_8))
                 }
-            } catch (e: ReaderAccessException) {
-                throw e
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -115,9 +70,9 @@ object BiliCacheParser {
             val entries = try {
                 list(folder)
             } catch (e: Exception) {
-                if (e is ReaderAccessException || e is CancellationException) throw e
+                if (e is CancellationException) throw e
                 if (depth == 0) throw IllegalStateException(
-                    "无法读取目录 " + folder.name + "。请检查目录是否存在，并重新授权。", e
+                    "无法读取目录 " + folder.name + "。请检查目录是否存在。", e
                 )
                 warnings += "无法读取子目录 $relative"
                 return
@@ -168,19 +123,7 @@ object BiliCacheParser {
             }
         }
 
-        // A grant at Android/data must never recurse into unrelated applications.
-        var selected = root
-        val segments = when {
-            path.equals("Android", true) -> listOf("data", PACKAGE, "download")
-            path.endsWith("Android/data", true) || root.name == "data" -> listOf(PACKAGE, "download")
-            root.name == PACKAGE -> listOf("download")
-            else -> emptyList()
-        }
-        for (name in segments) {
-            selected = list(selected).firstOrNull { it.directory && it.name == name }
-                ?: error("未找到或无法访问子目录 $name。请直接选择哔哩哔哩缓存目录。")
-        }
-        visit(selected, "", 0, emptyList())
+        visit(root, "", 0, emptyList())
         return ScanResult(videos.values.sortedBy { it.title.lowercase(Locale.ROOT) }, warnings)
     }
 

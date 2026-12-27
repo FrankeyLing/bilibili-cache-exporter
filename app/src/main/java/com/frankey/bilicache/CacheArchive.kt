@@ -73,7 +73,7 @@ internal object CacheArchive {
             }) { INVALID_PATH }
 
             val leaf = parts.last()
-            val keep = !entry.isDirectory && CacheReadPolicy.fileName(leaf)
+            val keep = !entry.isDirectory && CacheFiles.isCacheFile(leaf)
             val json = keep && leaf.endsWith(".json", ignoreCase = true)
             val limit = when {
                 json -> 2 * MIB
@@ -81,7 +81,7 @@ internal object CacheArchive {
                 else -> MAX_BYTES
             }
             val output = if (keep) {
-                check(parts.size - 1 <= CacheReadPolicy.MAX_DEPTH) { "缓存目录超过 12 层，请单独压缩视频所在的文件夹。" }
+                check(parts.size - 1 <= CacheFiles.MAX_DEPTH) { "缓存目录超过 12 层，请单独压缩视频所在的文件夹。" }
                 check(written.add(name.lowercase(Locale.ROOT))) { "压缩包中的文件重名。" }
                 var parent = root
                 for (part in parts.dropLast(1)) {
