@@ -4,7 +4,7 @@ param(
     [string]$AdbPath = 'adb'
 )
 $ErrorActionPreference = 'Stop'
-$expected = 'd9ebdf5b49a64e94e4d45eef95389846fdd5262c475b97571e63d8d68865e976'
+$expected = '1ec48449d2f0dafa52b153b4304663395ce0222c25722be29f3bb4254b8d040e'
 $adb = (Get-Command -Name $AdbPath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $rows = @(& $adb devices -l | Where-Object { $_ -match '^\S+\s+device\s' })
 if ($LASTEXITCODE -ne 0 -or !$rows.Count) {

@@ -1,8 +1,12 @@
 package com.frankey.bilicache
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.util.Log
@@ -45,6 +49,8 @@ data class ExportUiState(
 }
 
 private const val RECONNECT = "只读助手未运行。"
+internal const val NEED_ALL_FILES = "需要开启“所有文件访问权限”才能直接读取原目录。"
+private const val NEED_STORAGE = "需要授予存储权限才能直接读取原目录。"
 
 private fun Uri.originalTreeGrant(): OriginalTreeGrant? {
     if (scheme != "content" || !DocumentsContract.isTreeUri(this) || pathSegments.size != 2) return null
@@ -185,9 +191,20 @@ class ExportViewModel(application: Application) : AndroidViewModel(application) 
 
     fun scan(source: Source) = startScan(source, emptyList())
 
+    private fun canScanOriginal(): Boolean {
+        val app = getApplication<Application>()
+        return if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else app.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    }
+
     private fun startScan(source: Source, trees: List<Uri>, persistent: Boolean = true) {
         if (_state.value.busy) return
         require((source == Source.TREE) == trees.isNotEmpty())
+        if (source == Source.DIRECT && !canScanOriginal()) {
+            _state.value = ExportUiState(Source.DIRECT,
+                error = if (Build.VERSION.SDK_INT >= 30) NEED_ALL_FILES else NEED_STORAGE)
+            return
+        }
         val uri = trees.firstOrNull()
         val old = _state.value
         _state.value = ExportUiState(source, uri, isScanning = true)

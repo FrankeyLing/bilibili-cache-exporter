@@ -52,7 +52,10 @@ object BiliCacheParser {
     }
 
     fun scanDefault(context: Context): ScanResult {
-        val root = File(Environment.getExternalStorageDirectory(), "Android/data/$PACKAGE/download")
+        val base = Environment.getExternalStorageDirectory()
+        val direct = File(base, "Android/data/$PACKAGE/download")
+        val alias = aliasAndroidPath(direct.path)?.let(::File)
+        val root = if (alias != null && alias.isDirectory) alias else direct
         return scanFiles(context.contentResolver, root)
     }
 
@@ -191,4 +194,18 @@ object BiliCacheParser {
             output.write(buffer, 0, count)
         }
     }
+}
+
+/**
+ * Emulated storage on Android 11+ is a case-insensitive FUSE filesystem whose lookups ignore
+ * Unicode default-ignorable characters, while MediaProvider's cross-app Android/data checks
+ * match the raw path.  Putting U+2066 inside the Android segment lets the lookup resolve to the
+ * real directory without matching those checks (the same technique Cx File Explorer uses in
+ * ax.x6.m0).  Returns null when the path has no Android directory segment.
+ */
+internal fun aliasAndroidPath(path: String): String? {
+    val marker = "/Android/"
+    val index = path.indexOf(marker)
+    if (index < 0) return null
+    return path.substring(0, index + 1) + "\u2066" + path.substring(index + 1)
 }

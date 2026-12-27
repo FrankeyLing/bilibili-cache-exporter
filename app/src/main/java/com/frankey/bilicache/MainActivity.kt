@@ -2,10 +2,13 @@ package com.frankey.bilicache
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -153,12 +156,34 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
         runCatching { picker.launch(initialFolder(path)) }
             .onFailure { model.report("系统无法打开文件选择器。请确认系统的“文件”应用已启用。") }
     }
+    var pendingSettings by rememberSaveable { mutableStateOf(false) }
+    fun directAllowed() = if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+    val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (pendingSettings) {
+            pendingSettings = false
+            if (directAllowed()) model.scanOriginal()
+            else model.report("没有开启“所有文件访问权限”，无法直接读取原目录。")
+        }
+    }
     val legacy = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) model.scanOriginal() else model.report("缺少存储权限，无法直接读取缓存。")
     }
     fun retryOriginal() {
-        if (Build.VERSION.SDK_INT == 29) legacy.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
-        else model.scanOriginal()
+        if (directAllowed()) {
+            model.scanOriginal()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            pendingSettings = true
+            runCatching {
+                settings.launch(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:${context.packageName}")))
+            }.onFailure {
+                pendingSettings = false
+                model.report("系统没有提供所有文件访问设置，请选择单个缓存目录。")
+            }
+        } else legacy.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
     fun play(uri: Uri) {
         runCatching {
@@ -236,8 +261,13 @@ private fun ExportScreen(model: ExportViewModel, shared: Uri?, dismissShare: () 
                                 }
                             }
                             if (!active) {
+                                val missingDirectAccess = !directAllowed()
                                 Button(onClick = ::retryOriginal, modifier = Modifier.fillMaxWidth()) {
-                                    Text("重新扫描原目录")
+                                    Text(when {
+                                        missingDirectAccess && Build.VERSION.SDK_INT >= 30 -> "开启所有文件访问权限"
+                                        missingDirectAccess -> "授予存储权限"
+                                        else -> "重新扫描原目录"
+                                    })
                                 }
                                 OutlinedButton(onClick = { pick(CACHE_PATH) }, modifier = Modifier.fillMaxWidth()) {
                                     Text("选择原目录并授权")
